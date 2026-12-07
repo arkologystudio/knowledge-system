@@ -455,6 +455,32 @@ export interface OperationContext {
  * Helper rather than inline so every read-side handler routes through the
  * same precedence ladder — drift between sites is the bug class.
  */
+/**
+ * WRITE-authority confinement for the DESTRUCTIVE source ops
+ * (`sources_remove`). Ported from upstream gbrain v0.50.5.0 (668b9bac30).
+ * Federation (`ctx.auth.allowedSources`) is READ authority and confers no
+ * removal right, so this deliberately does NOT consult `sourceScopeOpts`:
+ *  - trusted local CLI (`remote === false`) passes unconditionally;
+ *  - an untrusted caller that is BOUND (carries a write source and/or a
+ *    federated grant) may name ONLY its write source; a bound caller with no
+ *    write source (or the `__all__` sentinel) may name nothing;
+ *  - an UNBOUND untrusted caller (no write source, no federated grant)
+ *    keeps full authority. In this build `OperationContext.sourceId` is
+ *    always populated (defaults to 'default'), so in practice every remote
+ *    caller is bound and may remove only its own write source; hard-removing
+ *    any other source is an operator action on the host CLI.
+ * Out-of-authority ids answer `not_found`, identical to a nonexistent id.
+ */
+export function assertSourceInCallerWriteScope(ctx: OperationContext, id: string): void {
+  if (ctx.remote === false) return;
+  const writeSource = ctx.auth?.sourceId ?? ctx.sourceId;
+  const bound = writeSource !== undefined || ctx.auth?.allowedSources !== undefined;
+  if (!bound) return;
+  if (writeSource === undefined || writeSource === '__all__' || id !== writeSource) {
+    throw new OperationError('not_found', `Unknown source: ${id}`);
+  }
+}
+
 export function sourceScopeOpts(ctx: OperationContext): { sourceId?: string; sourceIds?: string[] } {
   // v129: when the DATABASE is enforcing this request (ctx.engine.rlsScoped —
   // set only by the Postgres withRlsScope after the role drop + GUC), stand
@@ -3023,7 +3049,7 @@ const put_raw_data: Operation = {
 
 const get_raw_data: Operation = {
   name: 'get_raw_data',
-  description: 'Retrieve raw data for a page',
+  description: 'Retrieve raw data for a page. Raw data follows the page\'s soft-delete: a soft-deleted page returns [] exactly like a missing page; restore_page brings the rows back.',
   params: {
     slug: { type: 'string', required: true },
     source: { type: 'string', description: 'Filter by source' },
@@ -4381,7 +4407,9 @@ const sources_add: Operation = {
         p.federated === undefined ? null : (p.federated as boolean),
       cloneDir: remoteCloneDir,
     });
-    return row;
+    // Never serialize a source's webhook secret (upstream v0.59.20.0).
+    const { redactSourceConfig } = await import('./source-config-redact.ts');
+    return { ...row, config: redactSourceConfig(row.config) };
   },
   cliHints: { name: 'sources_add', hidden: true },
 };
@@ -4413,7 +4441,11 @@ const sources_remove: Operation = {
     'Hard-remove a source (cascades pages/chunks/embeddings). Refuses to ' +
     'delete the auto-managed clone dir unless its resolved path is confined ' +
     'under $GBRAIN_HOME/clones/ (realpath+lstat — symlink-safe). For most ' +
-    'workflows prefer sources_archive for the soft-delete path.',
+    'workflows prefer sources_archive for the soft-delete path. ' +
+    "Confined to the caller's WRITE authority: an untrusted caller may remove " +
+    'only its own write source (a federated read grant does not make a source ' +
+    'removable); any other id answers not_found. Only the trusted local CLI ' +
+    'can remove any source.',
   params: {
     id: { type: 'string', required: true },
     confirm_destructive: {
@@ -4430,6 +4462,7 @@ const sources_remove: Operation = {
   mutating: true,
   scope: 'sources_admin',
   handler: async (ctx, p) => {
+    assertSourceInCallerWriteScope(ctx, p.id as string);
     const { removeSource } = await import('./sources-ops.ts');
     return removeSource(ctx.engine, {
       id: p.id as string,

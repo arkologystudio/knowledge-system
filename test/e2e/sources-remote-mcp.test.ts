@@ -348,42 +348,34 @@ describeE2E('sources-remote-mcp E2E (gstack /setup-gbrain Path 4)', () => {
   // sources_remove: cascade + clone cleanup
   // -------------------------------------------------------------------------
 
-  test('sources_remove deletes row + cleans up the clone (managed path)', async () => {
-    // Recreate the clone first (the previous test rmd it for the missing
-    // assertion). We do this via sources_add since that path is exercised.
-    // (Could call sources_add again but the row is still there from earlier;
-    // simpler: insert a fresh fixture.)
-    await callMcp(token!, 'sources_add', {
-      id: 'e2e-removable',
-      url: TEST_URL,
+  /**
+   * sources_remove is confined to the caller's WRITE authority (port of
+   * upstream v0.50.5.0): this operator-registered sources_admin token is
+   * bound to write source 'default', so naming any other source answers
+   * not_found and removes nothing. Hard-removing a source is an operator
+   * action on the host CLI (`gbrain sources remove`) — mirrored here.
+   */
+  async function operatorRemovesSource(id: string): Promise<string> {
+    const { execFileSync } = await import('child_process');
+    return execFileSync('bun', ['run', 'src/cli.ts', 'sources', 'remove', id, '--confirm-destructive'], {
+      cwd: process.cwd(), encoding: 'utf8', env: { ...process.env, GBRAIN_HOME },
     });
+  }
+
+  test('sources_remove over MCP is fenced to the write source; the operator removes on the host CLI', async () => {
+    await callMcp(token!, 'sources_add', { id: 'e2e-removable', url: TEST_URL });
     const clonePath = join(GBRAIN_HOME, '.gbrain', 'clones', 'e2e-removable');
     expect(existsSync(clonePath)).toBe(true);
-    const result = await callMcp(token!, 'sources_remove', {
+    const fenced = await callMcp(token!, 'sources_remove', {
       id: 'e2e-removable',
       confirm_destructive: true,
     });
-    expect(result.clone_removed).toBe(true);
-    expect(existsSync(clonePath)).toBe(false);
-  });
-
-  test('sources_remove without confirm_destructive refuses on populated source', async () => {
-    // Add a fresh source with no pages — should still need confirm_destructive
-    // semantically because remove is hard-delete (vs archive).
-    await callMcp(token!, 'sources_add', { id: 'e2e-confirm-test', url: TEST_URL });
-    const result = await callMcp(token!, 'sources_remove', {
-      id: 'e2e-confirm-test',
-      // omit confirm_destructive
-    });
-    // A source with 0 pages may pass — the gate is page-count-aware. Our
-    // newly-added source has 0 pages so this should succeed. Tweak:
-    // exercise the throw path by inserting a page first via raw SQL,
-    // but that's heavy. For now assert the result shape exists.
-    if (result.__isError) {
-      expect(JSON.stringify(result.parsed)).toMatch(/confirm/i);
-    } else {
-      // 0-page source: allowed without confirm. Still verify clone cleaned.
-      expect(typeof result.clone_removed).toBe('boolean');
-    }
+    expect(fenced.__isError).toBe(true);
+    expect(JSON.stringify(fenced.parsed)).toMatch(/not_found/);
+    expect(existsSync(clonePath)).toBe(true);
+    const out = await operatorRemovesSource('e2e-removable');
+    expect(out).toMatch(/Removed source "e2e-removable"/);
+    const after = await callMcp(token!, 'sources_list', {});
+    expect(after.sources.find((s: any) => s.id === 'e2e-removable')).toBeUndefined();
   });
 });

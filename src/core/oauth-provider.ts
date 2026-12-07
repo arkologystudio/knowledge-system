@@ -24,7 +24,7 @@ import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/serv
 import type { AuthInfo as SdkAuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { InvalidTokenError, InvalidClientMetadataError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { hashToken, generateToken, isUndefinedColumnError } from './utils.ts';
-import { hasScope, assertAllowedScopes, parseScopeString, InvalidScopeError } from './scope.ts';
+import { hasScope, assertAllowedScopes, parseScopeString, InvalidScopeError, dcrScopeViolation } from './scope.ts';
 import type { AuthInfo as CoreAuthInfo } from './operations.ts';
 import { parseLegacyTokenScope } from './legacy-token-scope.ts';
 import {
@@ -333,25 +333,14 @@ class GBrainClientsStore implements OAuthRegisteredClientsStore {
       validateRedirectUri(String(uri));
     }
 
-    // v0.28: ALLOWED_SCOPES allowlist. RFC 6749 §5.2 invalid_scope. The DCR
-    // path is reachable by any unauthenticated network caller when --enable-dcr
-    // is on, so this is the security-relevant gate (manual CLI registration
-    // is operator-trusted).
-    assertAllowedScopes(parseScopeString(client.scope));
-
-    // v0.41.3 (T5): validate token_endpoint_auth_method on the DCR path so
-    // `--enable-dcr` is not the looser entry point. CLI and admin paths gate
-    // through the same `validateTokenEndpointAuthMethod` helper — all three
-    // registration entry points share one allow-list.
-    const authMethod = validateTokenEndpointAuthMethod(client.token_endpoint_auth_method);
-
     // v0.42 (#1353): the DCR path is the unauthenticated network entry point.
-    // `client_credentials` skips /authorize consent entirely, so a self-
-    // registered DCR client must NOT get it by default. Default the grant to
-    // `authorization_code` (the consent-bearing flow) when unspecified, and
-    // reject an explicit `client_credentials` request unless the operator opted
-    // in via `--enable-dcr-insecure`. Manual CLI/admin registration bypasses
-    // this store method, so operators can still mint machine clients directly.
+    // `client_credentials` skips /authorize entirely, so a self-registered DCR
+    // client must NOT get it by default. Default the grant to
+    // `authorization_code` when unspecified, and reject an explicit
+    // `client_credentials` request unless the operator opted in via
+    // `--enable-dcr-insecure`. Gated BEFORE the scope ceiling: when the grant
+    // is not on offer at all the reply must say so, not "limited to read".
+    // Manual CLI/admin registration bypasses this store method.
     const grantTypes = (client.grant_types && client.grant_types.length > 0)
       ? client.grant_types
       : ['authorization_code'];
@@ -362,6 +351,28 @@ class GBrainClientsStore implements OAuthRegisteredClientsStore {
         'client via the gbrain CLI / admin API.',
       );
     }
+
+    // DCR scope ceiling (upstream v0.50.5.0): anonymous registration may hold
+    // at most `read write` (`read` for an allowed client_credentials
+    // registration). Privileged scopes (admin, sources_admin, users_admin,
+    // agent) are REJECTED with 400 invalid_client_metadata, never silently
+    // granted — /authorize has no owner-approval step in this build, so the
+    // ceiling is the only thing between a self-registered client and admin.
+    const requestedScopes = parseScopeString(client.scope);
+    const ceilingViolation = dcrScopeViolation(requestedScopes, grantTypes);
+    if (ceilingViolation) throw new InvalidClientMetadataError(ceilingViolation);
+
+    // v0.28: ALLOWED_SCOPES allowlist. RFC 6749 §5.2 invalid_scope. The DCR
+    // path is reachable by any unauthenticated network caller when --enable-dcr
+    // is on, so this is the security-relevant gate (manual CLI registration
+    // is operator-trusted).
+    assertAllowedScopes(requestedScopes);
+
+    // v0.41.3 (T5): validate token_endpoint_auth_method on the DCR path so
+    // `--enable-dcr` is not the looser entry point. CLI and admin paths gate
+    // through the same `validateTokenEndpointAuthMethod` helper — all three
+    // registration entry points share one allow-list.
+    const authMethod = validateTokenEndpointAuthMethod(client.token_endpoint_auth_method);
 
     const clientId = generateToken('gbrain_cl_');
     // v0.34.1 (#909): RFC 7591 §2 — clients that authenticate at the token
