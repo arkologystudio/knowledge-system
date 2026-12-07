@@ -2,6 +2,49 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.43.0.30] - 2026-12-07
+
+Selected upstream gbrain fixes ported into the fork (dream safety, security,
+ranking, link integrity). Hand-ported; each commit cites its upstream source.
+
+### Fixed
+
+- **Dream no longer writes unsupported claims into your wiki.** Pages the
+  dream synthesize phase writes are now checked against the transcripts they
+  came from. Quotes that are not in the source, and numbers or dates the
+  source does not support, are moved out of the body into an
+  `unverified_claims` list in the page's frontmatter, and the corrected page
+  is committed to git before the index is updated. On by default; turn it off
+  with `dream.synthesize.quote_verify false`.
+- **Search stops burying concept pages under hub pages.** When a query only
+  matches by meaning (no keyword or graph match), popularity boosts such as
+  backlinks and recency no longer re-order the results. Knob:
+  `search.metadata_boost_gate` (`lexical`, the default, or `always`).
+- **Search credits pages that several retrieval methods agree on.** Votes are
+  counted per page, so a page found by both keyword and meaning ranks above a
+  page each method placed lower, even when they matched different passages.
+- **Graph answers survive the reranker.** Up to three answers found through
+  typed links ("who invested in ...") are kept above reranked text results.
+  Knob: `search.relational_rerank_pin` (0 to 10, 0 turns it off).
+- **Near-names no longer link to the wrong person or company.** A reference
+  like a misspelled name now stays unresolved instead of attaching to a
+  different entity with a similar name; the same name written in another
+  order or case still resolves.
+- **Security hardening.** Dynamic client registration is limited to read and
+  write scopes, a connected agent can only remove the source it is bound to,
+  raw data of deleted pages is no longer served, and secrets are not echoed
+  back by `sources add` or printed inline by `sources webhook set`.
+
+### To take advantage of v0.43.0.30
+
+No migration. Deploy and restart `gbrain serve`. The search cache refills
+once (its key changed). To keep the old ranking for a brain:
+
+```
+gbrain config set search.metadata_boost_gate always
+gbrain config set search.relational_rerank_pin 0
+```
+
 ## [0.43.0.29] - 2026-10-19
 
 ### Added
