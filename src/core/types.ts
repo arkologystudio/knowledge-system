@@ -870,6 +870,19 @@ export interface SearchResult {
    */
   alias_hit?: boolean;
   /**
+   * Set by pinRelationalRows (relational-rerank-pin.ts) on relational-arm
+   * rows re-pinned above the reranked text rows. Autocut always keeps these
+   * (they carry low cross-encoder scores by construction).
+   */
+  relational_pinned?: boolean;
+  /**
+   * Lexical-arm membership flag (not stamped by the keyword arm today; carried
+   * for upstream parity). OR-propagated
+   * through page-grain RRF (rrf-page-fusion.ts) so a row fusion first saw via
+   * a vector list still reads keyword_hit when the keyword arm also had it.
+   */
+  keyword_hit?: boolean;
+  /**
    * T4 — the strongest signal that surfaced this page (alias_hit >
    * exact_title_match > high_vector_match > keyword_exact > weak_semantic).
    * Computed by classifyEvidence at the end of the hybrid pipeline.
@@ -1187,6 +1200,17 @@ export interface SearchOpts {
    */
   relationalRetrieval?: boolean;
   relationalRetrievalDepth?: number;
+  /**
+   * Per-call `metadata_boost_gate` override ('always' | 'lexical'). Per-call
+   * wins over `search.metadata_boost_gate` config wins over the mode bundle.
+   * Unparseable values are unset. See search/metadata-boost-gate.ts.
+   */
+  metadataBoostGate?: unknown;
+  /**
+   * Per-call `relational_rerank_pin` override (0..10; 0/'off' disables).
+   * See search/relational-rerank-pin.ts.
+   */
+  relationalRerankPin?: unknown;
 }
 
 /**
@@ -1650,6 +1674,13 @@ export interface HybridSearchMeta {
    * `gbrain search --explain`.
    */
   autocut?: import('./search/autocut.ts').AutocutDecision;
+  /**
+   * metadata_boost_gate decision — stamped on every embedding-backed query
+   * (even under `always`) so an operator can count vector-only-voter queries.
+   */
+  metadata_boost_gate?: import('./search/metadata-boost-gate.ts').MetadataBoostGateDecision;
+  /** relational_rerank_pin decision — present only when at least one row was pinned. */
+  relational_rerank_pin?: import('./search/relational-rerank-pin.ts').RelationalRerankPinDecision;
   /**
    * v0.32.x (search-lite): token budget enforcement metadata. Omitted when
    * no budget was applied (backward-compatible with pre-search-lite
