@@ -43,6 +43,7 @@ import { serializeMarkdown, serializePageToMarkdown } from '../markdown.ts';
 import type { Page, PageType } from '../types.ts';
 import { validateSourceId } from '../utils.ts';
 import { safeSplitIndex } from '../text-safe.ts';
+import { verifyAndRepairDreamPages, readVerifyEpoch, type TranscriptForVerify } from './synthesize-verify.ts';
 
 // Slug regex from validatePageSlug — kept in sync.
 // Used for the orchestrator-written summary index slug.
@@ -407,6 +408,13 @@ export async function runPhaseSynthesize(
     const childIds: number[] = [];
     /** Map child job_id → chunk metadata for D6 orchestrator-side slug rewrite. */
     const chunkInfo = new Map<number, { idx: number; hash6: string }>();
+    /** Map child job_id → transcript file path (quote-verify grounding). */
+    const jobRawSource = new Map<number, string>();
+    /** Transcript text by file path (quote-verify grounding). */
+    const transcriptsByPath = new Map<string, TranscriptForVerify>();
+    // Epoch before any child can write: pages created after it are this
+    // run's own and are verified whole; older pages only on what changed.
+    const verifyEpoch = config.quoteVerify ? await readVerifyEpoch(engine) : new Date();
     /** Skip reasons for the cycle report (D5 cap hits, D8 legacy-key skips). */
     const skipReports: Array<{ filePath: string; reason: string }> = [];
 
@@ -487,6 +495,8 @@ export async function runPhaseSynthesize(
           { allowProtectedSubmit: true },
         );
         childIds.push(child.id);
+        jobRawSource.set(child.id, t.filePath);
+        transcriptsByPath.set(t.filePath, { content: t.content });
         if (isChunked) {
           chunkInfo.set(child.id, { idx: i, hash6 });
         }
@@ -523,7 +533,25 @@ export async function runPhaseSynthesize(
     // even if Sonnet drops the chunk suffix.
     // v0.32.8: refs carry source_id so reverseWriteRefs picks the correct
     // (source, slug) row (currently always 'default' from subagent put_page).
-    const writtenRefs = await collectChildPutPageSlugs(engine, childIds, chunkInfo);
+    const writtenRefs = await collectChildPutPageSlugs(engine, childIds, chunkInfo, jobRawSource);
+
+    // Mechanical claim verification (upstream v0.59.18 port): any sentence
+    // whose quote is not in its source transcript, crosses or misattributes a
+    // speaker, or states a number/date the transcript does not, leaves the
+    // body and is kept in frontmatter `unverified_claims`. Runs BEFORE the
+    // reverse-write so the .md on disk carries the verified body. Fail-open
+    // per page. Kill switch: dream.synthesize.quote_verify=false.
+    let quoteVerify: Record<string, unknown> = { enabled: false };
+    if (config.quoteVerify && writtenRefs.length > 0) {
+      const sinceByTranscript = await loadChildWriteEpochs(engine, childIds, jobRawSource, verifyEpoch);
+      const verifyRefs = writtenRefs.flatMap(r => r.raw_sources.length > 0
+        ? r.raw_sources.map(raw_source => ({ slug: r.slug, source_id: r.source_id, raw_source }))
+        : [{ slug: r.slug, source_id: r.source_id }]);
+      quoteVerify = {
+        enabled: true,
+        ...(await verifyAndRepairDreamPages(engine, verifyRefs, transcriptsByPath, { since: verifyEpoch, sinceByTranscript })),
+      };
+    }
 
     // Dual-write: reverse-render each DB row → markdown file.
     const reverseWriteCount = await reverseWriteRefs(engine, opts.brainDir, writtenRefs);
@@ -552,6 +580,7 @@ export async function runPhaseSynthesize(
       // synthesize wrote in this cycle.
       written_slugs: writtenSlugs,
       reverse_write_count: reverseWriteCount,
+      quote_verify: quoteVerify,
       child_outcomes: childOutcomes,
       // Children submitted (one per chunk for chunked transcripts; one per
       // transcript for single-chunk). Differs from transcripts_processed
@@ -593,6 +622,9 @@ interface SynthConfig {
    * `dream.synthesize.max_chunks_per_transcript`.
    */
   maxChunksPerTranscript: number;
+  /** Mechanical claim verification on dream pages (default on). Kill switch:
+   * `dream.synthesize.quote_verify=false`. */
+  quoteVerify: boolean;
 }
 
 async function loadSynthConfig(engine: BrainEngine): Promise<SynthConfig> {
@@ -621,6 +653,7 @@ async function loadSynthConfig(engine: BrainEngine): Promise<SynthConfig> {
   const cooldownHoursStr = await engine.getConfig('dream.synthesize.cooldown_hours');
   const maxPromptTokensStr = await engine.getConfig('dream.synthesize.max_prompt_tokens');
   const maxChunksStr = await engine.getConfig('dream.synthesize.max_chunks_per_transcript');
+  const quoteVerifyRaw = await engine.getConfig('dream.synthesize.quote_verify');
 
   let excludePatterns: string[] = ['medical', 'therapy'];
   if (excludeStr) {
@@ -658,6 +691,7 @@ async function loadSynthConfig(engine: BrainEngine): Promise<SynthConfig> {
     cooldownHours: cooldownHoursStr ? Math.max(0, parseInt(cooldownHoursStr, 10) || 12) : 12,
     maxPromptTokens,
     maxChunksPerTranscript,
+    quoteVerify: quoteVerifyRaw?.trim().toLowerCase() !== 'false',
   };
 }
 
@@ -960,10 +994,12 @@ CONTEXT
 - Source file basename: ${baseSlugSegment}${chunkBanner}${priorContradictionsBlock}
 
 OUTPUT POLICY (ALL of these are required)
-1. Quote the user verbatim. Do not paraphrase memorable phrasings.
+1. Quote the user verbatim. Quotation marks are ONLY for spans reproducible EXACTLY from the transcript below — if you cannot reproduce a span exactly, paraphrase it WITHOUT quotation marks. Do not paraphrase memorable phrasings you can quote exactly.
 2. Cross-reference compulsively: every new page MUST contain at least one wikilink (e.g., \`[ref](people/jane-doe)\` or \`[[people/jane-doe]]\`) to existing brain content. Use the search tool to find existing pages first.
 3. Do NOT write to any path outside the allow-list shown in the put_page schema.
 4. Slug discipline: lowercase alphanumeric and hyphens only, slash-separated segments. NO underscores, NO file extensions.
+5. Preserve concrete facts: carry the specific numbers, dates, dollar amounts, names, and who-decided-what OF the salient content you write about, exactly as the transcript states them. Do not add routine logistics for their own sake.
+6. Ground every claim in the transcript. Attribute speculation as speculation ("the user wondered whether..."), and never state a completion state or outcome the transcript does not show. Quotes, numbers and dates that cannot be found in the transcript are removed from the page by a mechanical check after you write it.
 
 TASKS
 A. Reflections (self-knowledge, pattern recognition, emotional processing):
@@ -1011,7 +1047,8 @@ async function collectChildPutPageSlugs(
   engine: BrainEngine,
   childIds: number[],
   chunkInfo: Map<number, { idx: number; hash6: string }>,
-): Promise<Array<{ slug: string; source_id: string }>> {
+  jobRawSource: Map<number, string> = new Map(),
+): Promise<Array<{ slug: string; source_id: string; raw_sources: string[] }>> {
   if (childIds.length === 0) return [];
   // Raw fetch — NO SELECT DISTINCT. Preserves per-child slug duplicates so
   // the orchestrator sees what each child wrote. COALESCE handles both
@@ -1033,13 +1070,24 @@ async function collectChildPutPageSlugs(
         AND status = 'complete'`,
     [childIds],
   );
-  const rewritten = new Set<string>();
+  // slug → transcripts whose child wrote it (quote verification grounds a
+  // page against every transcript that wrote it).
+  const rewritten = new Map<string, Set<string>>();
   for (const r of rows) {
     if (typeof r.slug !== 'string' || r.slug.length === 0) continue;
-    const ci = chunkInfo.get(r.job_id);
-    rewritten.add(ci ? rewriteChunkedSlug(r.slug, ci.hash6, ci.idx) : r.slug);
+    const jobId = Number(r.job_id);
+    const ci = chunkInfo.get(jobId);
+    const slug = ci ? rewriteChunkedSlug(r.slug, ci.hash6, ci.idx) : r.slug;
+    const sources = rewritten.get(slug) ?? new Set<string>();
+    const raw = jobRawSource.get(jobId);
+    if (raw) sources.add(raw);
+    rewritten.set(slug, sources);
   }
-  return Array.from(rewritten).sort().map(slug => ({ slug, source_id: 'default' }));
+  return Array.from(rewritten.keys()).sort().map(slug => ({
+    slug,
+    source_id: 'default',
+    raw_sources: Array.from(rewritten.get(slug)!).sort(),
+  }));
 }
 
 /**
@@ -1051,6 +1099,33 @@ async function collectChildPutPageSlugs(
  * Reuses the existing `minion_jobs.idempotency_key` index — no schema
  * additions. One indexed lookup per worth-processing transcript.
  */
+/**
+ * Per-transcript write epochs: the earliest creation time of the child jobs
+ * that synthesized each transcript. A resumed child created in an earlier run
+ * (idempotency key hit) keeps its original epoch, so the pages it wrote then
+ * still count as its own. Transcripts without a job row fall back to
+ * `fallback`.
+ */
+async function loadChildWriteEpochs(
+  engine: BrainEngine,
+  childIds: number[],
+  jobRawSource: Map<number, string>,
+  fallback: Date,
+): Promise<Map<string, Date>> {
+  const out = new Map<string, Date>();
+  for (const path of jobRawSource.values()) out.set(path, fallback);
+  if (!childIds.length) return out;
+  const rows = await engine.executeRaw<{ id: number | string; created_at: unknown }>(
+    'SELECT id, created_at FROM minion_jobs WHERE id = ANY($1::int[])', [childIds]);
+  for (const row of rows) {
+    const path = jobRawSource.get(Number(row.id));
+    const at = new Date(row.created_at as string);
+    if (!path || Number.isNaN(at.getTime())) continue;
+    if (at < (out.get(path) ?? fallback)) out.set(path, at);
+  }
+  return out;
+}
+
 async function hasLegacySingleChunkCompletion(
   engine: BrainEngine,
   filePath: string,
@@ -1242,4 +1317,5 @@ function makeError(cls: string, code: string, message: string, hint?: string): P
 // double-encoded jsonb regression). Not part of the runtime contract.
 export const __testing = {
   collectChildPutPageSlugs,
+  loadChildWriteEpochs,
 };
