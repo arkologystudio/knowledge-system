@@ -870,6 +870,13 @@ export interface SearchResult {
    */
   alias_hit?: boolean;
   /**
+   * Set by applyExactTitlePin when the whole query equals this page's name
+   * (full title, or the long form / initialism of a "Long Name (LN)" title)
+   * and the page was lifted to the top of the candidate set. base_score is
+   * untouched. Counts as evidence=exact_title_match.
+   */
+  exact_title_pin?: boolean;
+  /**
    * Set by pinRelationalRows (relational-rerank-pin.ts) on relational-arm
    * rows re-pinned above the reranked text rows. Autocut always keeps these
    * (they carry low cross-encoder scores by construction).

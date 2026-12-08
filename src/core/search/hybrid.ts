@@ -40,7 +40,7 @@ import {
 } from './relational-rerank-pin.ts';
 import { applyReranker } from './rerank.ts';
 import { autoDetectDetail, classifyQuery, isAmbiguousModalityQuery } from './query-intent.ts';
-import { isTitlePhraseMatch } from './title-match.ts';
+import { isTitlePhraseMatch, isExactTitleMatch, tokenizeTitle } from './title-match.ts';
 import { normalizeAlias } from './alias-normalize.ts';
 import { stampEvidence } from './evidence.ts';
 import { expandAnchors, hydrateChunks } from './two-pass.ts';
@@ -341,6 +341,64 @@ export function applyTitleBoost(
       r.title_match_boost = factor; // attribution stamp (v0.40.4 convention)
     }
   }
+}
+
+const MAX_EXACT_TITLE_QUERY_TOKENS = 6; // longer queries are prose, not a name
+const MAX_EXACT_TITLE_PAGES = 3;        // collision cap (several pages, one name)
+
+/**
+ * Exact-title pin. When the whole query IS a page's name (isExactTitleMatch:
+ * the full title, or the long form / initialism of a "Long Name (LN)" title),
+ * that page goes to the top of the candidate set.
+ *
+ * Why a pin and not a bigger multiplier: the title-phrase boost is a fixed
+ * 1.25x, and a concept or person page whose name appears all over the corpus
+ * starts far behind the pages that repeat the name in their body (fused base
+ * ~0.55 vs ~0.85 on the Arkology brain), so no bounded multiplier closes the
+ * gap without also over-promoting loose phrase matches. "The query is exactly
+ * this page's name" is navigational intent; it gets rank 1.
+ *
+ * Bounds: only pages already in the candidate set (no injection, no I/O);
+ * queries of at most MAX_EXACT_TITLE_QUERY_TOKENS tokens; at most
+ * MAX_EXACT_TITLE_PAGES pages, kept in their existing relative order;
+ * `base_score` untouched. Runs after the reranker and alias hop, like the
+ * alias hop. Returns a NEW sorted array.
+ */
+export function applyExactTitlePin(results: SearchResult[], query: string): SearchResult[] {
+  if (!query || results.length === 0) return results;
+  const qLen = tokenizeTitle(query).length;
+  if (qLen === 0 || qLen > MAX_EXACT_TITLE_QUERY_TOKENS) return results;
+
+  const key = (r: SearchResult) => `${r.source_id ?? 'default'}::${r.slug}`;
+  const pinned: string[] = [];
+  for (const r of results) { // results arrive sorted best-first
+    if (!r.title || !Number.isFinite(r.score)) continue;
+    const k = key(r);
+    if (pinned.includes(k)) continue;
+    if (isExactTitleMatch(query, r.title)) {
+      pinned.push(k);
+      if (pinned.length >= MAX_EXACT_TITLE_PAGES) break;
+    }
+  }
+  if (pinned.length === 0) return results;
+
+  const out = [...results];
+  const top = out.reduce((m, r) => (Number.isFinite(r.score) && r.score > m ? r.score : m), 0);
+  // Best chunk of each pinned page, in existing order, lands above `top`;
+  // the first pinned page ends highest.
+  const seen = new Set<string>();
+  let rank = 0;
+  for (const r of out) {
+    const k = key(r);
+    if (!pinned.includes(k)) continue;
+    r.exact_title_pin = true;
+    if (seen.has(k)) continue; // only the page's best chunk is lifted
+    seen.add(k);
+    r.score = top + (pinned.length - rank) * 1e-6;
+    rank++;
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out;
 }
 
 /** Default title-phrase boost multiplier (mode-overridable via `title_boost`). */
@@ -1088,10 +1146,11 @@ export async function hybridSearch(
     }
     // T3/T4 — alias hop + evidence stamp even without an embedding provider
     // (the named-thing fix is most valuable exactly when vector is unavailable).
-    const noEmbedHopped = await applyAliasHop(engine, dedupResults(noEmbedResults), query, {
+    const noEmbedAliased = await applyAliasHop(engine, dedupResults(noEmbedResults), query, {
       sourceId: opts?.sourceId,
       sourceIds: opts?.sourceIds,
     });
+    const noEmbedHopped = (resolvedMode.title_boost ?? 0) > 1.0 ? applyExactTitlePin(noEmbedAliased, query) : noEmbedAliased;
     stampEvidence(noEmbedHopped);
     const noEmbedSliced = noEmbedHopped.slice(offset, offset + limit);
     // v0.32.3 search-lite: budget enforcement on the no-embedding-provider path.
@@ -1320,10 +1379,11 @@ export async function hybridSearch(
       await runPostFusionStages(engine, fallbackResults, postFusionOpts);
       fallbackResults.sort((a, b) => b.score - a.score);
     }
-    const kwHopped = await applyAliasHop(engine, dedupResults(fallbackResults), query, {
+    const kwAliased = await applyAliasHop(engine, dedupResults(fallbackResults), query, {
       sourceId: opts?.sourceId,
       sourceIds: opts?.sourceIds,
     });
+    const kwHopped = (resolvedMode.title_boost ?? 0) > 1.0 ? applyExactTitlePin(kwAliased, query) : kwAliased;
     stampEvidence(kwHopped);
     const kwSliced = kwHopped.slice(offset, offset + limit);
     // v0.32.3 search-lite: budget enforcement on the keyword-fallback path too.
@@ -1526,10 +1586,14 @@ export async function hybridSearch(
   // T3 — free-text alias hop. Runs AFTER rerank so a query that is a page's
   // declared chosen name reliably surfaces that page regardless of how the
   // reranker scored body chunks. Fail-open on pre-v110 brains.
-  const aliasHopped = await applyAliasHop(engine, reranked, query, {
+  const aliasOnly = await applyAliasHop(engine, reranked, query, {
     sourceId: opts?.sourceId,
     sourceIds: opts?.sourceIds,
   });
+
+  // Exact-title pin: the query is exactly a candidate page's name -> rank 1.
+  // Shares the `title_boost` switch (<= 1.0 turns both title stages off).
+  const aliasHopped = (resolvedMode.title_boost ?? 0) > 1.0 ? applyExactTitlePin(aliasOnly, query) : aliasOnly;
 
   // T4 — stamp evidence + create_safety so the agent's don't-duplicate
   // decision keys off WHY a page matched, not a raw blended score. Stamp on
