@@ -89,5 +89,44 @@ export function isTitlePhraseMatch(query: string, title: string): boolean {
   return containsTokenRun(tTokens, qTokens);
 }
 
+/**
+ * Name variants a title declares: the full title, and — when the title ends in
+ * a parenthetical that is the initialism of the words before it, e.g.
+ * "Commitment Pooling Protocol (CPP)" — the long form and the initialism.
+ * The initialism test keeps "(draft)" / "(v0.6)" style suffixes from becoming
+ * names. Each variant is a token array.
+ */
+export function titleNameVariants(title: string): string[][] {
+  const full = tokenizeTitle(title);
+  if (full.length === 0) return [];
+  const variants: string[][] = [full];
+  const m = /^(.*\S)\s*\(([^()]+)\)\s*$/u.exec(title ?? '');
+  if (m) {
+    const main = tokenizeTitle(m[1]);
+    const inner = tokenizeTitle(m[2]);
+    if (main.length >= 2 && inner.length === 1) {
+      const initialsAll = main.map(t => t[0]).join('');
+      const initialsContent = contentTokens(main).map(t => t[0]).join('');
+      if (inner[0] === initialsAll || inner[0] === initialsContent) {
+        variants.push(main, inner);
+      }
+    }
+  }
+  return variants;
+}
+
+/**
+ * True iff the query IS the page's name: its normalized tokens equal one of
+ * the title's name variants exactly (see titleNameVariants). Stricter than
+ * isTitlePhraseMatch — a phrase inside a longer title does not qualify.
+ */
+export function isExactTitleMatch(query: string, title: string): boolean {
+  const q = tokenizeTitle(query);
+  if (q.length === 0) return false;
+  return titleNameVariants(title).some(
+    v => v.length === q.length && v.every((t, i) => t === q[i]),
+  );
+}
+
 // Exported for unit tests.
 export const __test__ = { tokenizeTitle, contentTokens, containsTokenRun, STOPWORDS, MIN_CONTENT_TOKENS };

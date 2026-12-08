@@ -44,7 +44,7 @@ export const SOLID_MATCH_FLOOR = 0.6;
 
 export function classifyEvidence(r: SearchResult): Evidence {
   if (r.alias_hit) return 'alias_hit';
-  if (r.title_match_boost && r.title_match_boost > 1.0) return 'exact_title_match';
+  if (r.exact_title_pin || (r.title_match_boost && r.title_match_boost > 1.0)) return 'exact_title_match';
   const base = typeof r.base_score === 'number' ? r.base_score : r.score;
   if (Number.isFinite(base) && base >= HIGH_MATCH_FLOOR) return 'high_vector_match';
   if (Number.isFinite(base) && base >= SOLID_MATCH_FLOOR) return 'keyword_exact';
