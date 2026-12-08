@@ -1,0 +1,24 @@
+# Load the softdog watchdog early in boot so PID 1 can open /dev/watchdog0.
+#
+# Not /etc/modules-load.d: Ubuntu's kernel packages deny-list every watchdog
+# driver (/lib/modprobe.d/blacklist_linux_*.conf: "blacklist softdog"), and
+# systemd-modules-load honours that ("Module 'softdog' is deny-listed").
+# An explicit `modprobe softdog` by name is not affected by the deny-list.
+#
+# Must run before the boot transaction completes: PID 1 only looks for a
+# watchdog device until then ("Failed to open any watchdog device before the
+# initial transaction completed").
+[Unit]
+Description=Load softdog for the systemd runtime watchdog (kb-vps)
+Documentation=https://github.com/arkologystudio/knowledge-system/blob/master/ops/kb-vps/README.md
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/modprobe softdog
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=kb-vps nightly backup at 01:15 SAST
+Documentation=https://github.com/arkologystudio/knowledge-system/blob/master/ops/kb-vps/RESTORE.md
+
+[Timer]
+OnCalendar=*-*-* 01:15:00 Africa/Johannesburg
+# A night missed because the box was down runs at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

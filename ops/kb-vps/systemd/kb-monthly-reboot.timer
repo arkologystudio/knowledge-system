@@ -1,0 +1,12 @@
+[Unit]
+Description=kb-vps monthly reboot, first Sunday 03:30 SAST
+Documentation=https://github.com/arkologystudio/knowledge-system/blob/master/ops/kb-vps/README.md
+
+[Timer]
+OnCalendar=Sun *-*-01..07 03:30:00 Africa/Johannesburg
+# Never catch up a missed reboot at boot time — that would reboot a box that
+# has only just come back.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

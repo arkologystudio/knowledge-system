@@ -1,0 +1,11 @@
+[Unit]
+Description=kb-vps self-check 4 min after boot, then every 5 min
+Documentation=https://github.com/arkologystudio/knowledge-system/blob/master/ops/kb-vps/README.md
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

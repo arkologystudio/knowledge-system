@@ -1,0 +1,10 @@
+[Unit]
+Description=kb-vps scheduled monthly reboot (surfaces update-related boot failures on a schedule)
+Documentation=https://github.com/arkologystudio/knowledge-system/blob/master/ops/kb-vps/README.md
+
+[Service]
+Type=oneshot
+# Let a running nightly backup or dream cycle finish (max 30 min), then reboot.
+# After boot, kb-selfcheck republishes status.json; if the box does not come
+# back, the external probe sees the status document stop updating and alerts.
+ExecStart=/bin/bash -c 'for i in $$(seq 60); do systemctl -q is-active kb-backup.service knowledge-system-dream.service || break; sleep 30; done; logger -t kb-monthly-reboot "scheduled monthly reboot"; systemctl reboot'

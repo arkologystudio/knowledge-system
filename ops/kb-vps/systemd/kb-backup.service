@@ -1,0 +1,14 @@
+[Unit]
+Description=kb-vps nightly backup (local 7-day rotation + age-encrypted off-box push)
+Documentation=https://github.com/arkologystudio/knowledge-system/blob/master/ops/kb-vps/RESTORE.md
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kb-backup
+# Re-publish the status document straight away so last_backup_at is current.
+ExecStartPost=-/usr/local/bin/kb-selfcheck
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=45min

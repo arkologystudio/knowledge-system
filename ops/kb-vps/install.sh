@@ -18,7 +18,13 @@ SYSTEMD_DST=/etc/systemd/system
 BIN_DST=/usr/local/bin
 
 ALL=0
-[ "${1:-}" = "--all" ] && ALL=1
+HARDENING=0
+for a in "$@"; do
+  case "$a" in
+    --all) ALL=1 ;;
+    --hardening) HARDENING=1 ;;
+  esac
+done
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: must run as root (writes to $SYSTEMD_DST and $BIN_DST)." >&2
@@ -59,9 +65,51 @@ if [ "$ALL" -eq 1 ]; then
   fi
 fi
 
+if [ "$HARDENING" -eq 1 ]; then
+  # Backups, public status document, hang watchdog, monthly reboot.
+  # See README.md "Hardening" and RESTORE.md. Every overwritten file keeps a
+  # timestamped .bak beside it.
+  echo "==> --hardening: backup, self-check, watchdog, monthly reboot"
+  put() {  # src dst mode
+    if [ -f "$2" ] && ! diff -q "$1" "$2" >/dev/null; then
+      cp -a "$2" "$2.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+    fi
+    install -D -m "$3" "$1" "$2"
+  }
+  command -v age >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q age
+  put "$REPO_DIR/kb-backup.sh"                 "$BIN_DST/kb-backup"                   0755
+  put "$REPO_DIR/kb-selfcheck.py"              "$BIN_DST/kb-selfcheck"                0755
+  put "$REPO_DIR/kb-backup.age-recipient.txt"  /etc/kb-backup/age-recipient.txt       0644
+  for u in kb-backup.service kb-backup.timer kb-selfcheck.service kb-selfcheck.timer \
+           kb-monthly-reboot.service kb-monthly-reboot.timer; do
+    put "$SYSTEMD_SRC/$u" "$SYSTEMD_DST/$u" 0644
+  done
+  W="$REPO_DIR/watchdog"
+  put "$W/kb-softdog.service"                  "$SYSTEMD_DST/kb-softdog.service"          0644
+  # Superseded: Ubuntu deny-lists softdog, so modules-load.d never loaded it.
+  [ -f /etc/modules-load.d/softdog.conf ] && mv /etc/modules-load.d/softdog.conf "$REPO_DIR/softdog.modules-load.superseded" || true
+  put "$W/modprobe.d-softdog.conf"             /etc/modprobe.d/softdog.conf               0644
+  put "$W/system.conf.d-10-kb-watchdog.conf"   /etc/systemd/system.conf.d/10-kb-watchdog.conf 0644
+  put "$W/sysctl.d-90-kb-panic-reboot.conf"    /etc/sysctl.d/90-kb-panic-reboot.conf      0644
+  modprobe softdog
+  sysctl -q -p /etc/sysctl.d/90-kb-panic-reboot.conf
+  if [ ! -f /root/.ssh/kb_vps_backups_deploy ]; then
+    echo "    NOTE: off-box push needs the deploy key /root/.ssh/kb_vps_backups_deploy and the" >&2
+    echo "    'kb-backups-gh' ssh alias — see RESTORE.md 'Rebuild from scratch'." >&2
+  fi
+fi
+
 echo "==> reloading systemd"
 systemctl daemon-reload
 systemctl enable --now gbrain-pull-watch.timer >/dev/null
+if [ "$HARDENING" -eq 1 ]; then
+  # daemon-reexec makes PID 1 re-read system.conf.d (RuntimeWatchdogSec) now
+  # rather than at the next boot. It does not restart services.
+  systemctl daemon-reexec
+  systemctl enable --now kb-softdog.service kb-backup.timer kb-selfcheck.timer kb-monthly-reboot.timer >/dev/null
+  systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec | sed 's/^/    /'
+  wdctl 2>/dev/null | sed 's/^/    /' || true
+fi
 
 # The July 2026 incident: a `gbrain autopilot` systemd USER unit ran a second
 # 5-minute sync loop against the same clone, racing the system unit's git pull
