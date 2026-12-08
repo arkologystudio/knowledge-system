@@ -25,6 +25,7 @@
  * client registration (see SECURITY.md).
  */
 
+import { mcpServerInfo } from './display-name.ts';
 import { createHash } from 'crypto';
 import type { BrainEngine } from '../core/engine.ts';
 import { buildToolDefs } from './tool-defs.ts';
@@ -350,7 +351,7 @@ export async function startHttpTransport(opts: HttpTransportOptions) {
           {
             result: {
               protocolVersion: '2025-03-26',
-              serverInfo: { name: 'gbrain', version: VERSION },
+              serverInfo: mcpServerInfo(VERSION),
               capabilities: { tools: {} },
             },
             jsonrpc: '2.0',
