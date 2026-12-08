@@ -144,7 +144,9 @@ is under 60 min old, and that the last off-box backup is under 30 h old. Two
 consecutive failures open one issue assigned to the operators; recovery closes it.
 
 **Hang watchdog.** No hardware watchdog is exposed to this VM, so `softdog` is
-loaded at boot (`/etc/modules-load.d/softdog.conf`) with `soft_panic=0` (expiry
+loaded early in boot by `kb-softdog.service` (not `modules-load.d`: Ubuntu
+deny-lists all watchdog drivers, and the first reboot test proved
+`systemd-modules-load` skips it) with `soft_panic=0` (expiry
 = emergency reboot, not panic-and-halt), and PID 1 pets it
 (`/etc/systemd/system.conf.d/10-kb-watchdog.conf`: `RuntimeWatchdogSec=3min`,
 `RebootWatchdogSec=10min`). If PID 1 stops running its main loop for 3 minutes
@@ -154,8 +156,8 @@ Check: `systemctl show -p RuntimeWatchdogUSec` and `wdctl`.
 What it does **not** cover, honestly:
 
 - **Before PID 1 opens the watchdog** — firmware, bootloader, kernel and
-  initramfs, and the first moments of systemd until `softdog` is loaded by
-  `systemd-modules-load` (PID 1 then opens it). A hang there needs the
+  initramfs, and the first seconds of systemd until `kb-softdog.service` has
+  loaded the module (PID 1 then opens it). A hang there needs the
   provider panel. (Arming softdog from the initramfs with
   `watchdog.open_timeout` would close most of it, at the price of a reboot loop
   if PID 1 ever fails to take over; not done.)

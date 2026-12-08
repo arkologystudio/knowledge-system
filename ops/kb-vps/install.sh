@@ -85,7 +85,9 @@ if [ "$HARDENING" -eq 1 ]; then
     put "$SYSTEMD_SRC/$u" "$SYSTEMD_DST/$u" 0644
   done
   W="$REPO_DIR/watchdog"
-  put "$W/modules-load.d-softdog.conf"         /etc/modules-load.d/softdog.conf           0644
+  put "$W/kb-softdog.service"                  "$SYSTEMD_DST/kb-softdog.service"          0644
+  # Superseded: Ubuntu deny-lists softdog, so modules-load.d never loaded it.
+  [ -f /etc/modules-load.d/softdog.conf ] && mv /etc/modules-load.d/softdog.conf "$REPO_DIR/softdog.modules-load.superseded" || true
   put "$W/modprobe.d-softdog.conf"             /etc/modprobe.d/softdog.conf               0644
   put "$W/system.conf.d-10-kb-watchdog.conf"   /etc/systemd/system.conf.d/10-kb-watchdog.conf 0644
   put "$W/sysctl.d-90-kb-panic-reboot.conf"    /etc/sysctl.d/90-kb-panic-reboot.conf      0644
@@ -104,7 +106,7 @@ if [ "$HARDENING" -eq 1 ]; then
   # daemon-reexec makes PID 1 re-read system.conf.d (RuntimeWatchdogSec) now
   # rather than at the next boot. It does not restart services.
   systemctl daemon-reexec
-  systemctl enable --now kb-backup.timer kb-selfcheck.timer kb-monthly-reboot.timer >/dev/null
+  systemctl enable --now kb-softdog.service kb-backup.timer kb-selfcheck.timer kb-monthly-reboot.timer >/dev/null
   systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec | sed 's/^/    /'
   wdctl 2>/dev/null | sed 's/^/    /' || true
 fi
