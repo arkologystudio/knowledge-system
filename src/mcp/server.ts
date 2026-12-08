@@ -1,3 +1,4 @@
+import { mcpServerInfo } from './display-name.ts';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -19,7 +20,7 @@ import { resolveEntitiesToPointers, logDeliveredReflexPointers } from '../core/c
 export async function startMcpServer(engine: BrainEngine) {
   const instructions = await resolveMcpInstructions(engine);
   const server = new Server(
-    { name: 'gbrain', version: VERSION },
+    mcpServerInfo(VERSION),
     { capabilities: { tools: {} }, ...(instructions ? { instructions } : {}) },
   );
 

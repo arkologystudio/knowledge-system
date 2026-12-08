@@ -10,6 +10,7 @@
  * - Health check at /health
  */
 
+import { mcpServerInfo, mcpResourceName } from '../mcp/display-name.ts';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
@@ -890,7 +891,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     // a connector copying scopes_supported into /register is not steered into
     // the ceiling's 400. DCR off: every scope except operator-only `agent`.
     scopesSupported: scopesSupportedForDiscovery({ enableDcr: enableDcr === true }),
-    resourceName: 'GBrain MCP Server',
+    resourceName: mcpResourceName(),
   };
 
   // F12: DCR disable lives on the provider's constructor option above. The
@@ -1640,7 +1641,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     // initialize result so connected clients load the brain's house style.
     const instructions = await resolveMcpInstructions(engine);
     const server = new Server(
-      { name: 'gbrain', version: VERSION },
+      mcpServerInfo(VERSION),
       { capabilities: { tools: {} }, ...(instructions ? { instructions } : {}) },
     );
 
