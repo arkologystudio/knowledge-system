@@ -208,7 +208,7 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
     }
 
     // Copy raw data
-    const rawData = await sourceEngine.getRawData(page.slug, undefined, sourceOpts);
+    const rawData = await sourceEngine.getRawData(page.slug, undefined, { ...sourceOpts, includeDeleted: true });
     for (const rd of rawData) {
       await targetEngine.putRawData(page.slug, rd.source, rd.data, sourceOpts);
     }

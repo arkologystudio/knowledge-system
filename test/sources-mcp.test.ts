@@ -194,12 +194,75 @@ describe('sources_* handlers — happy path', () => {
         url: 'https://github.com/example/repo',
       })) as any;
       const removeOp = findOp('sources_remove');
-      const result = (await removeOp.handler(ctxRemote(['sources_admin']), {
+      // Remote removal is confined to the caller's own write source
+      // (OperationContext.sourceId is always populated in this build).
+      const own = { ...ctxRemote(['sources_admin']), sourceId: 'mcp-remove-test' };
+      const result = (await removeOp.handler(own, {
         id: 'mcp-remove-test',
         confirm_destructive: true,
       })) as any;
       expect(result.clone_removed).toBe(true);
       expect(existsSync(row.local_path)).toBe(false);
+    });
+  });
+
+  test('sources_add never returns a webhook secret (upstream v0.59.20)', async () => {
+    await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
+      const { redactSourceConfig } = await import('../src/core/source-config-redact.ts');
+      expect(redactSourceConfig({ webhook_secret: 's3cr3t', remote_url: 'x' })).toEqual({ webhook_secret: '<redacted>', remote_url: 'x' });
+      const row = (await findOp('sources_add').handler(ctxRemote(['sources_admin']), {
+        id: 'mcp-redact-test',
+        url: 'https://github.com/example/repo',
+      })) as any;
+      expect(JSON.stringify(row)).not.toContain('webhook_secret":"s');
+      expect(row.config).toBeDefined();
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// sources_remove confinement to WRITE authority (upstream v0.50.5.0)
+// ---------------------------------------------------------------------------
+
+describe('sources_remove — write-authority confinement', () => {
+  async function addVictim(id: string) {
+    await findOp('sources_add').handler(
+      { ...ctxRemote(['sources_admin']), remote: false } as OperationContext,
+      { id, url: 'https://github.com/example/repo' },
+    );
+  }
+
+  test('a client bound to one write source cannot remove another source (not_found)', async () => {
+    await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
+      await addVictim('victim-a');
+      const bound = ctxRemote(['sources_admin']); // write source 'default'
+      await expect(findOp('sources_remove').handler(bound, { id: 'victim-a', confirm_destructive: true }))
+        .rejects.toMatchObject({ code: 'not_found' });
+      const rows = await engine.executeRaw<{ id: string }>(`SELECT id FROM sources WHERE id = 'victim-a'`);
+      expect(rows).toHaveLength(1);
+    });
+  });
+
+  test('a federated READ grant naming a source does not make it removable', async () => {
+    await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
+      await addVictim('victim-b');
+      const ctx = ctxRemote(['sources_admin']);
+      const fed = { ...ctx, auth: { ...ctx.auth!, allowedSources: ['default', 'victim-b'] } };
+      await expect(findOp('sources_remove').handler(fed, { id: 'victim-b', confirm_destructive: true }))
+        .rejects.toMatchObject({ code: 'not_found' });
+    });
+  });
+
+  test('a bound client may remove its own write source; trusted local CLI may remove any', async () => {
+    await withEnv({ GBRAIN_HOME, PATH: fakePath() }, async () => {
+      await addVictim('victim-c');
+      const own = { ...ctxRemote(['sources_admin']), sourceId: 'victim-c' };
+      const r = (await findOp('sources_remove').handler(own, { id: 'victim-c', confirm_destructive: true })) as any;
+      expect(r.id).toBe('victim-c');
+      await addVictim('victim-d');
+      const local = { ...ctxRemote(['sources_admin']), remote: false } as OperationContext;
+      const r2 = (await findOp('sources_remove').handler(local, { id: 'victim-d', confirm_destructive: true })) as any;
+      expect(r2.id).toBe('victim-d');
     });
   });
 });

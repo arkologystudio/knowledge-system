@@ -28,7 +28,7 @@ import { operations, OperationError } from '../core/operations.ts';
 import type { OperationContext, AuthInfo } from '../core/operations.ts';
 import { GBrainOAuthProvider, validateTokenEndpointAuthMethod } from '../core/oauth-provider.ts';
 import type { SqlQuery } from '../core/oauth-provider.ts';
-import { hasScope, ALLOWED_SCOPES_LIST, normalizeScopesInput, parseScopeString } from '../core/scope.ts';
+import { hasScope, ALLOWED_SCOPES_LIST, normalizeScopesInput, parseScopeString, scopesSupportedForDiscovery } from '../core/scope.ts';
 import { summarizeMcpParams, dispatchToolCall } from '../mcp/dispatch.ts';
 import { paramDefToSchema } from '../mcp/tool-defs.ts';
 import { getBrainHotMemoryMeta } from '../core/facts/meta-hook.ts';
@@ -886,7 +886,10 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     // (Claude Desktop, ChatGPT, Perplexity) can discover sources_admin and
     // users_admin via /.well-known/oauth-authorization-server. The legacy
     // ['read','write','admin'] list left those new scopes invisible.
-    scopesSupported: [...ALLOWED_SCOPES_LIST],
+    // DCR on: advertise exactly the self-registration ceiling (read write) so
+    // a connector copying scopes_supported into /register is not steered into
+    // the ceiling's 400. DCR off: every scope except operator-only `agent`.
+    scopesSupported: scopesSupportedForDiscovery({ enableDcr: enableDcr === true }),
     resourceName: 'GBrain MCP Server',
   };
 

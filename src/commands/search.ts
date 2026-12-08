@@ -74,6 +74,8 @@ const KNOB_DESCRIPTIONS: Record<keyof ModeBundle, string> = {
   // v0.43 relational recall
   relationalRetrieval: 'Typed-edge relational recall arm (relational queries walk the graph; no-op otherwise)',
   relational_retrieval_depth: 'Max hops for relational traversal (1..3, 2 default)',
+  metadata_boost_gate: 'Skip metadata boosts when only the vector arm voted (lexical) or always apply them (always)',
+  relational_rerank_pin: 'Graph answers re-pinned above reranked text rows (0..10, 0 = off)',
 };
 
 interface SearchModesReport {

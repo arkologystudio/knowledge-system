@@ -31,8 +31,8 @@
   "scripts": {
     "dev": "bun run src/cli.ts",
     "mirror": "bun src/mirror/cli.ts",
-    "build": "bun build --compile --outfile bin/gbrain src/cli.ts",
-    "build:all": "bun build --compile --target=bun-darwin-arm64 --outfile bin/gbrain-darwin-arm64 src/cli.ts && bun build --compile --target=bun-linux-x64 --outfile bin/gbrain-linux-x64 src/cli.ts",
+    "build": "bun build --compile --no-compile-autoload-bunfig --outfile bin/gbrain src/cli.ts",
+    "build:all": "bun build --compile --no-compile-autoload-bunfig --target=bun-darwin-arm64 --outfile bin/gbrain-darwin-arm64 src/cli.ts && bun build --compile --no-compile-autoload-bunfig --target=bun-linux-x64 --outfile bin/gbrain-linux-x64 src/cli.ts",
     "build:admin": "cd admin && bun run build && cd .. && bun run scripts/build-admin-embedded.ts",
     "build:admin-embedded": "bun run scripts/build-admin-embedded.ts",
     "build:schema": "bash scripts/build-schema.sh",
@@ -145,5 +145,5 @@
     "bun": ">=1.3.10"
   },
   "license": "MIT",
-  "version": "0.43.0.29"
+  "version": "0.43.0.30"
 }

@@ -26,6 +26,12 @@
 import { createHash } from 'crypto';
 import { CR_MODES, type CRMode } from '../types.ts';
 import { getRecipe } from '../ai/recipes/index.ts';
+import {
+  DEFAULT_METADATA_BOOST_GATE,
+  normalizeMetadataBoostGate,
+  type MetadataBoostGate,
+} from './metadata-boost-gate.ts';
+import { DEFAULT_RELATIONAL_RERANK_PIN, normalizeRelationalRerankPin } from './relational-rerank-pin.ts';
 
 /**
  * Look up the `reranker.default_timeout_ms` declared by the resolved
@@ -273,6 +279,22 @@ export interface ModeBundle {
   relationalRetrieval: boolean;
   /** v0.43 — max hops for relational traversal. Default 2, hard-capped at 3. */
   relational_retrieval_depth: number;
+  /**
+   * Metadata boost gate (port of upstream v0.48.4). `lexical` skips the
+   * metadata-axis post-fusion boosts (backlink, salience, recency, graph
+   * signals, alias-resolved) when only the vector arm voted in fusion, so
+   * hub pages stop burying a paraphrased concept page. `always` is the
+   * pre-port pipeline. Override: per-call → `search.metadata_boost_gate` →
+   * bundle. See search/metadata-boost-gate.ts.
+   */
+  metadata_boost_gate: MetadataBoostGate;
+  /**
+   * Relational rerank pin (port of upstream v0.48.4). After the reranker,
+   * up to N relational-arm (graph) answers are re-pinned above reranked text
+   * rows. 0 disables. Override: per-call → `search.relational_rerank_pin` →
+   * bundle. See search/relational-rerank-pin.ts.
+   */
+  relational_rerank_pin: number;
 }
 
 /**
@@ -326,6 +348,8 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     relationalRetrieval: false,
     relational_retrieval_depth: 2,
     autocut_jump: 0.2,
+    metadata_boost_gate: 'lexical',
+    relational_rerank_pin: DEFAULT_RELATIONAL_RERANK_PIN,
   }),
   balanced: Object.freeze({
     cache_enabled: true,
@@ -384,6 +408,8 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     relationalRetrieval: true,
     relational_retrieval_depth: 2,
     autocut_jump: 0.2,
+    metadata_boost_gate: 'lexical',
+    relational_rerank_pin: DEFAULT_RELATIONAL_RERANK_PIN,
   }),
   tokenmax: Object.freeze({
     cache_enabled: true,
@@ -435,6 +461,8 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     relationalRetrieval: true,
     relational_retrieval_depth: 2,
     autocut_jump: 0.2,
+    metadata_boost_gate: 'lexical',
+    relational_rerank_pin: DEFAULT_RELATIONAL_RERANK_PIN,
   }),
 });
 
@@ -489,6 +517,8 @@ export interface SearchKeyOverrides {
   relationalRetrieval?: boolean;
   relational_retrieval_depth?: number;
   autocut_jump?: number;
+  metadata_boost_gate?: MetadataBoostGate;
+  relational_rerank_pin?: number;
 }
 
 /**
@@ -538,6 +568,8 @@ export interface SearchPerCallOpts {
   // v0.43 — relational recall per-call overrides.
   relationalRetrieval?: boolean;
   relational_retrieval_depth?: number;
+  metadata_boost_gate?: MetadataBoostGate;
+  relational_rerank_pin?: number;
 }
 
 /**
@@ -633,6 +665,8 @@ export function resolveSearchMode(input: ResolveSearchModeInput): ResolvedSearch
     // v0.43 — relational recall resolved via the same pick chain.
     relationalRetrieval: pick('relationalRetrieval'),
     relational_retrieval_depth: pick('relational_retrieval_depth'),
+    metadata_boost_gate: pick('metadata_boost_gate'),
+    relational_rerank_pin: pick('relational_rerank_pin'),
     resolved_mode,
     mode_valid: valid,
   };
@@ -747,7 +781,12 @@ export function attributeKnob<K extends keyof ModeBundle>(
 // to post-fix lookups. Same one-time global cold-miss pattern as the bumps
 // above (the hash is global, not per-provider); refills within
 // cache.ttl_seconds (3600s default).
-export const KNOBS_HASH_VERSION = 11;
+//
+// bump 11→12 (upstream ranking port: page-grain RRF, metadata_boost_gate,
+// relational_rerank_pin): fusion now votes per page and the two new knobs
+// change ranking, so every pre-port row must miss. `mbg` + `rrp` parts are
+// appended. One-time global cold-miss; refills within cache.ttl_seconds.
+export const KNOBS_HASH_VERSION = 12;
 
 /**
  * v0.36 (D8 / CDX-2) — second-arg context for the cache key. The
@@ -863,6 +902,10 @@ export function knobsHash(
     // test/model-pricing.test.ts-style drift guards and the mode tests.
     `rel=${knobs.relationalRetrieval ? 1 : 0}`,
     `reld=${knobs.relational_retrieval_depth ?? 2}`,
+    // v=12 additions (append-only): upstream ranking port. A partial-knobs
+    // literal without the fields hashes as the pre-port pipeline.
+    `mbg=${knobs.metadata_boost_gate ?? DEFAULT_METADATA_BOOST_GATE}`,
+    `rrp=${knobs.relational_rerank_pin ?? 0}`,
   ];
   const h = createHash('sha256');
   h.update(parts.join('|'));
@@ -1041,6 +1084,13 @@ export function loadOverridesFromConfig(
     if (Number.isFinite(n) && n >= 1 && n <= 3) out.relational_retrieval_depth = n;
   }
 
+  // Upstream ranking port — one parse contract each, shared with the
+  // per-call seams in hybrid.ts. Garbage falls through to the bundle.
+  const mbg = normalizeMetadataBoostGate(get('search.metadata_boost_gate'));
+  if (mbg !== undefined) out.metadata_boost_gate = mbg;
+  const rrp = normalizeRelationalRerankPin(get('search.relational_rerank_pin'));
+  if (rrp !== undefined) out.relational_rerank_pin = rrp;
+
   return out;
 }
 
@@ -1083,6 +1133,9 @@ export const SEARCH_MODE_CONFIG_KEYS: ReadonlyArray<string> = Object.freeze([
   'search.relational_retrieval',
   'search.relational_retrieval_depth',
   'search.autocut_jump',
+  // upstream ranking port
+  'search.metadata_boost_gate',
+  'search.relational_rerank_pin',
 ]);
 
 /**

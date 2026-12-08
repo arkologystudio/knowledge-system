@@ -26,6 +26,18 @@ import { applyAutocut, type AutocutDecision } from './autocut.ts';
 import { buildRelationalArm } from './relational-recall.ts';
 import { loadConfigWithEngine } from '../config.ts';
 import { dedupResults } from './dedup.ts';
+import { accumulateRrf } from './rrf-page-fusion.ts';
+import {
+  decideMetadataBoosts,
+  lexicalArmsVoted,
+  normalizeMetadataBoostGate,
+  type MetadataBoostGateDecision,
+} from './metadata-boost-gate.ts';
+import {
+  normalizeRelationalRerankPin,
+  pinRelationalRows,
+  type RelationalRerankPinDecision,
+} from './relational-rerank-pin.ts';
 import { applyReranker } from './rerank.ts';
 import { autoDetectDetail, classifyQuery, isAmbiguousModalityQuery } from './query-intent.ts';
 import { isTitlePhraseMatch } from './title-match.ts';
@@ -427,6 +439,14 @@ export interface PostFusionOpts {
    * metadata stages so a title hit can't bury a strong semantic match.
    */
   titleBoost?: number;
+  /**
+   * metadata_boost_gate (metadata-boost-gate.ts) decided the metadata-axis
+   * stages must not run: only the vector arm voted in fusion. Skips backlink,
+   * salience, recency (+ chronicle type boost), graph signals and
+   * alias-resolved as ONE block; base_score stamping and the title-phrase
+   * boost are untouched. Undefined/false = every stage runs.
+   */
+  skipMetadataBoosts?: boolean;
 }
 
 export async function runPostFusionStages(
@@ -453,8 +473,10 @@ export async function runPostFusionStages(
   // see plan `swift-sniffing-nygaard.md` D6 / codex outside-voice T2.
   const floorThreshold = computeFloorThreshold(results, opts.floorRatio);
 
+  const metadataOn = opts.skipMetadataBoosts !== true;
+
   // Backlink stage (existing behavior, preserved).
-  if (opts.applyBacklinks) {
+  if (metadataOn && opts.applyBacklinks) {
     try {
       const slugs = Array.from(new Set(results.map(r => r.slug)));
       const counts = await engine.getBacklinkCounts(slugs);
@@ -472,7 +494,7 @@ export async function runPostFusionStages(
   );
 
   // Salience stage (mattering, no time).
-  if (opts.salience !== 'off') {
+  if (metadataOn && opts.salience !== 'off') {
     try {
       const scores = await engine.getSalienceScores(refs);
       applySalienceBoost(results, scores, opts.salience, floorThreshold);
@@ -482,7 +504,7 @@ export async function runPostFusionStages(
   }
 
   // Recency stage (per-prefix decay, no mattering).
-  if (opts.recency !== 'off') {
+  if (metadataOn && opts.recency !== 'off') {
     try {
       const dates = await engine.getEffectiveDates(refs);
       const { DEFAULT_RECENCY_DECAY, DEFAULT_FALLBACK } = await import('./recency-decay.ts');
@@ -523,7 +545,7 @@ export async function runPostFusionStages(
   // shares the same floor-threshold so a weak hub gets the same
   // protection v0.35.6.0 added for other metadata boosts. Fail-open at
   // this level matches the per-stage non-fatal contract.
-  if (opts.graphSignalsEnabled) {
+  if (metadataOn && opts.graphSignalsEnabled) {
     try {
       const { applyGraphSignals } = await import('./graph-signals.ts');
       await applyGraphSignals(results, engine, {
@@ -544,10 +566,12 @@ export async function runPostFusionStages(
   // intent: "user explicitly disambiguated this as canonical." Defense-
   // in-depth: pre-v105 brains don't have slug_aliases table; the lookup
   // throws isUndefinedTableError and the stage no-ops.
-  try {
-    await applyAliasResolvedBoost(results, engine);
-  } catch {
-    // Non-fatal; preserves the per-stage contract.
+  if (metadataOn) {
+    try {
+      await applyAliasResolvedBoost(results, engine);
+    } catch {
+      // Non-fatal; preserves the per-stage contract.
+    }
   }
 }
 
@@ -852,6 +876,10 @@ export async function hybridSearch(
       // would be a no-op (both branches resolve to the same mode default).
       relationalRetrieval: opts?.relationalRetrieval,
       relational_retrieval_depth: opts?.relationalRetrievalDepth,
+      // Upstream ranking port — one parse contract per knob, same in both
+      // resolvers so the cache key matches the inner search.
+      metadata_boost_gate: normalizeMetadataBoostGate(opts?.metadataBoostGate),
+      relational_rerank_pin: normalizeRelationalRerankPin(opts?.relationalRerankPin),
     },
   });
 
@@ -1356,9 +1384,25 @@ export async function hybridSearch(
   // competes evenly with keyword/vector, not dominating. Empty for
   // non-relational queries → pure no-op. Rides every downstream stage (cosine
   // re-score, post-fusion boosts, dedup, reranker, autocut, token budget).
-  if (relationalList.length > 0 && effectiveModality !== 'image') {
+  const includeRelational = effectiveModality !== 'image';
+  if (relationalList.length > 0 && includeRelational) {
     allLists.push({ list: relationalList, k: baseRrfK });
   }
+
+  // metadata_boost_gate (port of upstream v0.48.4): did a lexical-class arm
+  // (keyword, relational) vote in fusion? If only vector arms voted and the
+  // gate is `lexical`, the metadata boosts are skipped so hub pages can't
+  // re-order a pure vector ranking. Image modality is exempt.
+  const metadataGateDecision: MetadataBoostGateDecision = decideMetadataBoosts({
+    gate: resolvedMode.metadata_boost_gate,
+    lexicalVoted: lexicalArmsVoted({
+      keywordFusionList: keywordResults,
+      titleFusionList: [],
+      relationalList,
+      includeRelational,
+    }),
+    modality: effectiveModality,
+  });
 
   let fused = rrfFusionWeighted(allLists, detail !== 'high');
 
@@ -1375,7 +1419,10 @@ export async function hybridSearch(
   // boost surface. Salience and recency are independent axes — either,
   // both, or neither fires depending on resolved modes.
   if (fused.length > 0) {
-    await runPostFusionStages(engine, fused, postFusionOpts);
+    await runPostFusionStages(engine, fused, {
+      ...postFusionOpts,
+      skipMetadataBoosts: !metadataGateDecision.boosts_applied,
+    });
     // v0.32.x search-lite: intent exact-match boost (entity/event intents).
     // No-op when boost factor is 1.0 (general intent or weighting disabled).
     if (intentWeights.exactMatchBoost !== 1.0) {
@@ -1458,9 +1505,23 @@ export async function hybridSearch(
     model: resolvedMode.reranker_model,
     timeoutMs: resolvedMode.reranker_timeout_ms,
   };
-  const reranked = rerankerOpts.enabled
+  const rerankedRaw = rerankerOpts.enabled
     ? await applyReranker(query, deduped, rerankerOpts as any)
     : deduped;
+
+  // Relational rerank pin (port of upstream v0.48.4). The cross-encoder
+  // scores chunk text, so typed-edge (graph) answers whose text need not
+  // mention the query get demoted. Re-pin up to N of them above the
+  // reranked text rows, in fused order. Only when the reranker actually
+  // reordered the pool, never for image modality (arm not fused there).
+  let relationalPinDecision: RelationalRerankPinDecision | undefined;
+  const reranked = rerankedRaw !== deduped && includeRelational && relationalList.length > 0
+    ? pinRelationalRows(rerankedRaw, relationalList, {
+      max: resolvedMode.relational_rerank_pin,
+      fusedOrder: deduped,
+      onPin: (d) => { relationalPinDecision = d; },
+    })
+    : rerankedRaw;
 
   // T3 — free-text alias hop. Runs AFTER rerank so a query that is a page's
   // declared chosen name reliably surfaces that page regardless of how the
@@ -1509,12 +1570,15 @@ export async function hybridSearch(
   if (resolvedMode.autocut && offset === 0) {
     const r = applyAutocut(
       returnPool,
-      (x) => x.rerank_score,
+      // Pinned relational rows carry low rerank scores by construction; keep
+      // them out of the cliff computation (and keep them, below).
+      (x) => (x.relational_pinned === true ? undefined : x.rerank_score),
       { enabled: true, jumpRatio: resolvedMode.autocut_jump, minKeep: 1 },
       // Preserve alias-hop exact matches: applyAliasHop injects the canonical
       // page AFTER reranking, so it has no rerank_score. Without this it would
-      // be dropped whenever autocut cuts on the scored set (Codex P1).
-      (x) => x.alias_hit === true,
+      // be dropped whenever autocut cuts on the scored set (Codex P1). Pinned
+      // relational rows are preserved for the same reason.
+      (x) => x.alias_hit === true || x.relational_pinned === true,
     );
     returnPool = r.kept;
     autocutDecision = r.decision;
@@ -1541,6 +1605,8 @@ export async function hybridSearch(
       : {}),
     ...(adaptiveDecision ? { adaptive_return: adaptiveDecision } : {}),
     ...(autocutDecision ? { autocut: autocutDecision } : {}),
+    metadata_boost_gate: metadataGateDecision,
+    ...(relationalPinDecision ? { relational_rerank_pin: relationalPinDecision } : {}),
   });
   return budgeted;
 }
@@ -1610,6 +1676,10 @@ export async function hybridSearchCached(
       // would be a no-op (both branches resolve to the same mode default).
       relationalRetrieval: opts?.relationalRetrieval,
       relational_retrieval_depth: opts?.relationalRetrievalDepth,
+      // Upstream ranking port — one parse contract per knob, same in both
+      // resolvers so the cache key matches the inner search.
+      metadata_boost_gate: normalizeMetadataBoostGate(opts?.metadataBoostGate),
+      relational_rerank_pin: normalizeRelationalRerankPin(opts?.relationalRerankPin),
     },
   });
   // v0.36 (D8 / CDX-2 + codex /ship #4): resolve column for the cache
@@ -1816,21 +1886,6 @@ export async function hybridSearchCached(
 }
 
 /**
- * RRF/dedup identity for a result row, at chunk granularity.
- *
- * Includes `source_id` so two same-slug pages in different federated sources
- * don't collapse into one fusion entry (the same composite-key discipline
- * `dedup.ts:pageKey` already uses at page granularity). Pre-fix the key was
- * `slug:chunk_id`, which silently merged cross-source rows and let a
- * synthetic chunkless row (chunk_id null) key on a text prefix; the
- * `(source_id, slug, chunk_id)` shape is collision-safe for both.
- */
-function rrfKey(r: SearchResult): string {
-  const source = r.source_id ?? 'default';
-  return `${source}:${r.slug}:${r.chunk_id ?? r.chunk_text.slice(0, 50)}`;
-}
-
-/**
  * Canonical query-cache scope key.
  *
  * The semantic cache stores results keyed by `(scope, query, knobs_hash)`.
@@ -1853,32 +1908,19 @@ export function cacheScopeKey(opts?: { sourceId?: string; sourceIds?: string[] }
 
 /**
  * v0.32.x search-lite — weighted RRF. Each list contributes with its own
- * effective k value, which lets intent weighting bias keyword vs vector
- * lists without re-weighting individual scores. Wraps rrfFusion internally
- * by computing weighted contributions in a single pass.
+ * effective k value (intent weighting biases keyword vs vector lists) and an
+ * optional weight (default 1).
+ *
+ * Votes at PAGE grain (rrf-page-fusion.ts, port of upstream v0.59.13): each
+ * list votes for a page once, at its best rank, and the page's lead chunk
+ * carries the summed page vote. A page several retrieval methods agree on is
+ * credited once per method even when each method picked a different chunk.
  */
 export function rrfFusionWeighted(
-  lists: Array<{ list: SearchResult[]; k: number }>,
+  lists: Array<{ list: SearchResult[]; k: number; weight?: number }>,
   applyBoost = true,
 ): SearchResult[] {
-  const scores = new Map<string, { result: SearchResult; score: number }>();
-
-  for (const { list, k } of lists) {
-    for (let rank = 0; rank < list.length; rank++) {
-      const r = list[rank];
-      const key = rrfKey(r);
-      const existing = scores.get(key);
-      const rrfScore = 1 / (k + rank);
-
-      if (existing) {
-        existing.score += rrfScore;
-      } else {
-        scores.set(key, { result: r, score: rrfScore });
-      }
-    }
-  }
-
-  const entries = Array.from(scores.values());
+  const entries = accumulateRrf(lists);
   if (entries.length === 0) return [];
 
   const maxScore = Math.max(...entries.map(e => e.score));
@@ -1891,34 +1933,22 @@ export function rrfFusionWeighted(
   }
 
   return entries
-    .sort((a, b) => b.score - a.score)
-    .map(({ result, score }) => ({ ...result, score }));
+    .sort((a, b) => b.score - a.score || b.own - a.own)
+    .map(({ result, score, keywordHit }) =>
+      keywordHit && result.keyword_hit !== true
+        ? { ...result, score, keyword_hit: true }
+        : { ...result, score });
 }
 
 /**
  * Reciprocal Rank Fusion: merge multiple ranked lists.
- * Each result gets score = sum(1 / (K + rank)) across all lists it appears in.
- * After accumulation: normalize to 0-1, then boost compiled_truth chunks.
+ * Each PAGE gets score = sum(1 / (K + rank)) across the lists it appears in
+ * (its best rank per list), carried by the page's lead chunk; other chunks
+ * keep their own vote. After accumulation: normalize to 0-1, then boost
+ * compiled_truth chunks.
  */
 export function rrfFusion(lists: SearchResult[][], k: number, applyBoost = true): SearchResult[] {
-  const scores = new Map<string, { result: SearchResult; score: number }>();
-
-  for (const list of lists) {
-    for (let rank = 0; rank < list.length; rank++) {
-      const r = list[rank];
-      const key = rrfKey(r);
-      const existing = scores.get(key);
-      const rrfScore = 1 / (k + rank);
-
-      if (existing) {
-        existing.score += rrfScore;
-      } else {
-        scores.set(key, { result: r, score: rrfScore });
-      }
-    }
-  }
-
-  const entries = Array.from(scores.values());
+  const entries = accumulateRrf(lists.map(list => ({ list, k })));
   if (entries.length === 0) return [];
 
   // Normalize to 0-1 by dividing by observed max
@@ -1938,10 +1968,13 @@ export function rrfFusion(lists: SearchResult[][], k: number, applyBoost = true)
     }
   }
 
-  // Sort by boosted score descending
+  // Sort by boosted score descending; a page's own-vote leader breaks ties
   return entries
-    .sort((a, b) => b.score - a.score)
-    .map(({ result, score }) => ({ ...result, score }));
+    .sort((a, b) => b.score - a.score || b.own - a.own)
+    .map(({ result, score, keywordHit }) =>
+      keywordHit && result.keyword_hit !== true
+        ? { ...result, score, keyword_hit: true }
+        : { ...result, score });
 }
 
 /**

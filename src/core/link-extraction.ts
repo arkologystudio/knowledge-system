@@ -16,6 +16,7 @@ import type { PageType } from './types.ts';
 import { ensureWellFormed } from './text-safe.ts';
 import { posix as posixPath } from 'path';
 import { slugifyPath } from './sync.ts';
+import { isIdentityEntity, sameEntityName } from './entities/resolve.ts';
 
 /**
  * v0.42.7 — link-extraction version stamp. Bump this ISO timestamp whenever the
@@ -1067,10 +1068,19 @@ export function makeResolver(
       // Step 3: pg_trgm fuzzy title match — both modes. Tries each hint in
       // order; first hint with a ≥0.55 similarity match wins. If no hints,
       // try the whole pages table.
+      // A person, company, fund or organization candidate must carry the same
+      // name tokens (sameEntityName, port of upstream v0.59.11): a near-name
+      // like "Carol Exampl" never links to a different person's page and
+      // stays unresolved instead. The candidate must also be a live page in
+      // the resolver's source (findByTitleFuzzy is not source-scoped).
       const searchHints = hints.length > 0 ? hints : [undefined];
+      const confident = async (slug: string): Promise<boolean> => {
+        const page = await engine.getPage(slug, opts.sourceId ? { sourceId: opts.sourceId } : undefined);
+        return !!page && (!isIdentityEntity(slug, page.type) || sameEntityName(trimmed, page.title, slug));
+      };
       for (const hint of searchHints) {
         const match = await engine.findByTitleFuzzy(trimmed, hint, 0.55);
-        if (match) {
+        if (match && await confident(match.slug)) {
           cache.set(cacheKey, match.slug);
           return match.slug;
         }
@@ -1081,13 +1091,13 @@ export function makeResolver(
       // mode skips this step entirely to keep migration deterministic.
       if (opts.mode === 'live') {
         try {
-          const results = await engine.searchKeyword(trimmed, { limit: 3 });
+          const results = await engine.searchKeyword(trimmed, { limit: 3, ...(opts.sourceId ? { sourceId: opts.sourceId } : {}) });
           if (results.length > 0 && results[0].score >= 0.8) {
             // Filter by dir hint if provided.
             const top = hints.length > 0
               ? results.find(r => hints.some(h => r.slug.startsWith(`${h}/`)))
               : results[0];
-            if (top) {
+            if (top && (!isIdentityEntity(top.slug, top.type) || sameEntityName(trimmed, top.title, top.slug))) {
               cache.set(cacheKey, top.slug);
               return top.slug;
             }

@@ -3927,29 +3927,30 @@ export class PostgresEngine implements BrainEngine {
   async getRawData(
     slug: string,
     source?: string,
-    opts?: { sourceId?: string },
+    opts?: { sourceId?: string; includeDeleted?: boolean },
   ): Promise<RawData[]> {
     const sql = this.sql;
     // v0.31.8 (D21): four-branch shape on (source provided, sourceId provided).
     // Postgres.js template-literal style doesn't compose fragments cleanly so
     // we enumerate.
     const sourceId = opts?.sourceId;
+    const alive = opts?.includeDeleted ? sql`` : sql`AND p.deleted_at IS NULL`; // raw_data follows the page soft-delete
     let rows;
     if (source && sourceId) {
       rows = await sql`SELECT rd.source, rd.data, rd.fetched_at FROM raw_data rd
-        JOIN pages p ON p.id = rd.page_id
+        JOIN pages p ON p.id = rd.page_id ${alive}
         WHERE p.slug = ${slug} AND rd.source = ${source} AND p.source_id = ${sourceId}`;
     } else if (source) {
       rows = await sql`SELECT rd.source, rd.data, rd.fetched_at FROM raw_data rd
-        JOIN pages p ON p.id = rd.page_id
+        JOIN pages p ON p.id = rd.page_id ${alive}
         WHERE p.slug = ${slug} AND rd.source = ${source}`;
     } else if (sourceId) {
       rows = await sql`SELECT rd.source, rd.data, rd.fetched_at FROM raw_data rd
-        JOIN pages p ON p.id = rd.page_id
+        JOIN pages p ON p.id = rd.page_id ${alive}
         WHERE p.slug = ${slug} AND p.source_id = ${sourceId}`;
     } else {
       rows = await sql`SELECT rd.source, rd.data, rd.fetched_at FROM raw_data rd
-        JOIN pages p ON p.id = rd.page_id
+        JOIN pages p ON p.id = rd.page_id ${alive}
         WHERE p.slug = ${slug}`;
     }
     return rows as unknown as RawData[];

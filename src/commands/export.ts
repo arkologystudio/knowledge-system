@@ -121,7 +121,7 @@ export async function runExport(engine: BrainEngine, args: string[]) {
     writeFileSync(filePath, md);
 
     // Export raw data as sidecar JSON
-    const rawData = await engine.getRawData(page.slug);
+    const rawData = await engine.getRawData(page.slug, undefined, { includeDeleted: true }); // the page list decides what exports; raw follows its page
     if (rawData.length > 0) {
       const slugParts = page.slug.split('/');
       const rawDir = join(outDir, ...slugParts.slice(0, -1), '.raw');
