@@ -1,0 +1,3 @@
+# Public age recipient for off-box backups (kb-backup). NOT a secret.
+# The matching identity lives off-box only, with the operators; see RESTORE.md.
+age1w23x8lml8f63j5pz7chdehlpfswm8g874g4jx03369cazm4ase9sd7ecj0

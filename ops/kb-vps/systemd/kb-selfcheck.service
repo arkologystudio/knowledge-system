@@ -1,0 +1,9 @@
+[Unit]
+Description=kb-vps self-check; publishes https://kb.arkology.studio/status.json
+Documentation=https://github.com/arkologystudio/knowledge-system/blob/master/ops/kb-vps/README.md
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kb-selfcheck
+TimeoutStartSec=3min

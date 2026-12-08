@@ -19,6 +19,11 @@ have survived a rebuild.
 | `knowledge-system-http.service` | HTTP MCP / OAuth server on :3131 (top level, not `systemd/` — tracked there first by the KS-E governance work, with a comment block explaining its non-obvious bind address; referenced by `docs/deploy/KS-E-governance-retrieval.md`) |
 | `systemd/knowledge-system-dream.{service,timer}` | Nightly 02:30 maintenance cycle |
 | `install.sh` | Idempotent installer |
+| `kb-backup.sh`, `systemd/kb-backup.{service,timer}`, `kb-backup.age-recipient.txt` | Nightly 01:15 backup: local 7-day rotation + age-encrypted off-box push. See [RESTORE.md](RESTORE.md) |
+| `kb-selfcheck.py`, `systemd/kb-selfcheck.{service,timer}` | Self-check 4 min after boot then every 5 min; publishes `https://kb.arkology.studio/status.json` |
+| `systemd/kb-monthly-reboot.{service,timer}` | Reboot on the first Sunday of the month, 03:30 SAST |
+| `watchdog/` | softdog + systemd `RuntimeWatchdogSec` + reboot-on-panic |
+| `RESTORE.md` | Backup layout, restore drill, rebuild-from-scratch checklist |
 
 Not in this table, because it is not a systemd unit: `/usr/local/bin/knowledge-system-serve`,
 the per-connection MCP stdio wrapper. See "Per-connection MCP stdio sessions" below —
@@ -115,6 +120,58 @@ ps -eo pid,ppid,etimes,rss,args | grep '[b]un /root/.bun/bin/gbrain serve'
 The systemd HTTP server (`/usr/local/bin/gbrain serve --http`, parented to PID 1)
 is a different process and must NOT be reaped by the `pkill` above — the path
 differs, which is what makes that pattern safe.
+
+## Hardening: backups, status, watchdog, scheduled reboot
+
+> **In short.** Installed with `ops/kb-vps/install.sh --hardening`. Added after
+> the November 2026 outage: the hypervisor power-cycled the VM, PID 1 froze just
+> after `basic.target` on the way back up (kernel alive, no docker, no ssh), and
+> the box sat dark for 26 days with no backups and nobody alerted.
+
+**Backups** — see [RESTORE.md](RESTORE.md).
+
+**Public status document.** `kb-selfcheck` checks the key units and containers
+and the local KS `/health`, reads the indexed commit from the KS database, folds
+in the backup state, writes `/var/lib/kb-status/status.json` and copies it into
+the `reverse-proxy` container, which serves it at `/status.json` (habitat-governance
+`ops/edge/`). It holds only commit SHAs, timestamps, booleans and the names of
+failing checks — never anything from an env file.
+
+**External alert.** The arkology-wiki workflow `brain uptime` (every 30 min,
+GitHub-hosted, so it works when this box is dead) checks OAuth discovery,
+`status.json` freshness and self-check, that the oldest un-indexed wiki commit
+is under 60 min old, and that the last off-box backup is under 30 h old. Two
+consecutive failures open one issue assigned to the operators; recovery closes it.
+
+**Hang watchdog.** No hardware watchdog is exposed to this VM, so `softdog` is
+loaded at boot (`/etc/modules-load.d/softdog.conf`) with `soft_panic=0` (expiry
+= emergency reboot, not panic-and-halt), and PID 1 pets it
+(`/etc/systemd/system.conf.d/10-kb-watchdog.conf`: `RuntimeWatchdogSec=3min`,
+`RebootWatchdogSec=10min`). If PID 1 stops running its main loop for 3 minutes
+the VM reboots itself. `kernel.panic=10` makes any kernel panic reboot too.
+Check: `systemctl show -p RuntimeWatchdogUSec` and `wdctl`.
+
+What it does **not** cover, honestly:
+
+- **Before PID 1 opens the watchdog** — firmware, bootloader, kernel and
+  initramfs, and the first moments of systemd until `softdog` is loaded by
+  `systemd-modules-load` (PID 1 then opens it). A hang there needs the
+  provider panel. (Arming softdog from the initramfs with
+  `watchdog.open_timeout` would close most of it, at the price of a reboot loop
+  if PID 1 ever fails to take over; not done.)
+- **PID 1 alive but a service hung** — e.g. docker or sshd wedged while PID 1
+  keeps looping. The watchdog will not fire; the external alert will.
+- **Kernel itself wedged** with interrupts off — softdog is a kernel timer and
+  dies with it. Only a hypervisor-level watchdog covers that.
+- **Hypervisor/host failure** — nothing on the box helps; the external alert fires.
+
+**Monthly reboot.** `kb-monthly-reboot.timer` reboots on the first Sunday of
+the month at 03:30 SAST (after waiting for any running backup or dream cycle),
+so a pending kernel or libc update that would break boot breaks on a schedule,
+at a quiet hour, with the external probe watching — not at the next unplanned
+power-cycle. `Persistent=false`: a missed slot is never caught up at boot.
+`unattended-upgrades` is on for security + updates but **does not reboot**
+(`Automatic-Reboot` unset); this timer is the only scheduled reboot.
 
 ## The failure mode this guards against
 
